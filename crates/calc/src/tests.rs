@@ -8,6 +8,7 @@ mod keyed_draws;
 mod levels;
 mod name_forms;
 mod names;
+mod stored_spill;
 
 fn c(s: &str) -> CellRef {
     CellRef::parse(s).unwrap()
