@@ -5,6 +5,9 @@ use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 
+#[cfg(debug_assertions)]
+mod read_fence;
+
 /// Formulas a formula may calculate on demand one inside the other (each needing one another's
 /// value before it is done). Each level takes stack, so a chain deeper than this is suspended and
 /// calculated from the top instead (see [`PassHost::calculate`]): long dependency chains calculate
@@ -359,6 +362,10 @@ pub(super) struct PassHost<'a> {
     /// While `watch`: the formulas being evaluated, innermost last, each with whether it is
     /// dynamic (its reads are noted).
     current: Vec<(Key, bool)>,
+    /// Debug builds: the formulas being evaluated and the reads found outside their precedents
+    /// (see `read_fence`).
+    #[cfg(debug_assertions)]
+    fence: read_fence::ReadFence,
     /// While `watch`: the anchors of the arrays the last `read_range` met reaching into its block
     /// from outside, which a worker keeps with a copy of the block (see `SheetBlocks::outside`).
     outside_read: Vec<CellRef>,
@@ -647,6 +654,8 @@ impl<'a> PassHost<'a> {
             note_pool: None,
             clock: 0,
             current: Vec::new(),
+            #[cfg(debug_assertions)]
+            fence: read_fence::ReadFence::default(),
             outside_read: Vec::new(),
             stored: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1110,10 +1119,14 @@ impl PassHost<'_> {
             let dynamic = self.dynamic().is_some_and(|d| d.contains(&k));
             self.current.push((k, dynamic));
         }
+        #[cfg(debug_assertions)]
+        self.fence_enter(k);
         let v = {
             let mut ev = Evaluator::new(self, k.0, k.1);
             ev.value_root(&expr)
         };
+        #[cfg(debug_assertions)]
+        self.fence_leave(k);
         if self.watch {
             self.current.pop();
         }
@@ -2514,38 +2527,18 @@ impl Host for PassHost<'_> {
         expr
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
-        if self.blocked {
-            return None;
-        }
-        self.note_read(sheet, RangeRef::new(anchor, anchor));
-        // On a worker, no entry left to note the read in.
-        if self.blocked {
-            return None;
-        }
-        let k = (sheet, anchor);
-        if !self.in_pass(&k) {
-            return self.wb.sheet(sheet)?.spill_ranges.get(&anchor).copied();
-        }
-        // Recalculated in this pass: its new array, unless something blocks it (#SPILL!).
-        self.compute(k);
-        let arr = self.spill(&k)?;
-        let end = CellRef::new(
-            anchor.row.saturating_add((arr.rows as u32).saturating_sub(1)),
-            anchor.col.saturating_add((arr.cols as u32).saturating_sub(1)),
-        );
-        let range = RangeRef::new(anchor, end);
-        #[cfg(test)]
-        self.walked_blocked();
-        let sh = self.wb.sheet(sheet)?;
-        let obstructed = end.row >= gridcraft_core::MAX_ROWS
-            || end.col >= gridcraft_core::MAX_COLS
-            || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (cell.formula.is_some() || !cell.value.is_empty()))
-            || sh.merges.iter().any(|m| m.intersects(&range));
-        (!obstructed).then_some(range)
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, RangeRef::cell(anchor), "spill_range");
+        let block = self.spill_block(sheet, anchor);
+        #[cfg(debug_assertions)]
+        self.fence_allow(sheet, block);
+        block
     }
     // A read by a dynamic formula of a planned round is noted (see `Watch::reads`); the reads
     // these make inside, cell by cell, are not noted again.
     fn cell_value(&mut self, sheet: usize, c: CellRef) -> Value {
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, RangeRef::cell(c), "cell_value");
         #[cfg(test)]
         self.read_blocked();
         self.note_read(sheet, RangeRef::new(c, c));
@@ -2558,6 +2551,8 @@ impl Host for PassHost<'_> {
         out
     }
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, range, "range_values");
         #[cfg(test)]
         self.read_blocked();
         self.note_read(sheet, range);
@@ -2566,12 +2561,18 @@ impl Host for PassHost<'_> {
     // The fast block reads go through `fast_read`, which notes the arrays meeting a block they
     // decline.
     fn visit_range(&mut self, sheet: usize, range: RangeRef, f: &mut dyn FnMut(&Value) -> bool) -> bool {
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, range, "visit_range");
         self.fast_read(sheet, range, |h| h.visit_values(sheet, range, f), |walked| !walked)
     }
     fn range_nonempty_bounds(&mut self, sheet: usize, range: RangeRef) -> Option<Option<RangeRef>> {
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, range, "range_nonempty_bounds");
         self.fast_read(sheet, range, |h| h.nonempty_bounds(sheet, range), Option::is_none)
     }
     fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<(f64, u64)> {
+        #[cfg(debug_assertions)]
+        self.fence_read(sheet, range, "range_sum");
         self.fast_read(sheet, range, |h| h.sum_constants(sheet, range), Option::is_none)
     }
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {
@@ -2647,6 +2648,38 @@ impl PassHost<'_> {
             self.note_declined_read(sheet, range);
         }
         out
+    }
+
+    /// The block an `A1#` reference to `anchor` resolves to (see [`Host::spill_range`]).
+    fn spill_block(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
+        if self.blocked {
+            return None;
+        }
+        self.note_read(sheet, RangeRef::new(anchor, anchor));
+        // On a worker, no entry left to note the read in.
+        if self.blocked {
+            return None;
+        }
+        let k = (sheet, anchor);
+        if !self.in_pass(&k) {
+            return self.wb.sheet(sheet)?.spill_ranges.get(&anchor).copied();
+        }
+        // Recalculated in this pass: its new array, unless something blocks it (#SPILL!).
+        self.compute(k);
+        let arr = self.spill(&k)?;
+        let end = CellRef::new(
+            anchor.row.saturating_add((arr.rows as u32).saturating_sub(1)),
+            anchor.col.saturating_add((arr.cols as u32).saturating_sub(1)),
+        );
+        let range = RangeRef::new(anchor, end);
+        #[cfg(test)]
+        self.walked_blocked();
+        let sh = self.wb.sheet(sheet)?;
+        let obstructed = end.row >= gridcraft_core::MAX_ROWS
+            || end.col >= gridcraft_core::MAX_COLS
+            || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (cell.formula.is_some() || !cell.value.is_empty()))
+            || sh.merges.iter().any(|m| m.intersects(&range));
+        (!obstructed).then_some(range)
     }
 
     fn read_cell(&mut self, sheet: usize, c: CellRef) -> Value {

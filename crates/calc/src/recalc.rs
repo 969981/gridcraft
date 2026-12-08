@@ -30,6 +30,9 @@ mod tests_plan;
 #[cfg(test)]
 mod tests_workers;
 
+#[cfg(all(test, debug_assertions))]
+mod tests_fence;
+
 /// Changed cells (in one `cells_changed`) from which a sheet's spill areas may be indexed.
 const INDEX_SPILLS_FROM: usize = 16;
 
@@ -1379,6 +1382,11 @@ impl Calc {
                 eprintln!("  iterative calculation: {} passes over {} formulas", passes, host.tainted.len());
             }
         }
+        // Debug builds: no formula of the round read outside its precedents (see `read_fence`); the
+        // calc tests fail on such a read, other debug builds log it, which shows in the desktop
+        // app's log only. Before the cycle return below, so a round that met a cycle is checked too.
+        #[cfg(debug_assertions)]
+        host.report_fenced_reads();
         #[cfg(test)]
         if !self.shadow {
             self.worker_levels += host.worker_levels;
