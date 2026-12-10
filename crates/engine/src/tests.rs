@@ -4260,6 +4260,107 @@ fn reopen(s: &mut Session) {
 }
 
 #[test]
+fn formula_entry_reports_only_new_circular_references() {
+    let mut s = s();
+    let pending = s.execute("cell.set", json!({"cell": "A1", "input": "=B1"})).unwrap();
+    assert!(pending.get("newCircularReferences").is_none());
+    let closed = s.execute("cell.set", json!({"cell": "B1", "input": "=A1"})).unwrap();
+    let original = s.execute("formulas.errorChecking", json!({})).unwrap()["circular"].clone();
+    assert_eq!(closed["value"], "#CIRC!");
+    assert_eq!(closed["newCircularReferences"], original);
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    assert!(s.take_ui_requests().is_empty(), "a headless entry only reports its result");
+
+    let dependent = s.execute("cell.set", json!({"cell": "C1", "input": "=A1"})).unwrap();
+    assert_eq!(dependent["value"], "#CIRC!");
+    assert!(dependent.get("newCircularReferences").is_none());
+    let unrelated = s.execute("cell.set", json!({"cell": "D1", "input": "17"})).unwrap();
+    assert!(unrelated.get("newCircularReferences").is_none());
+
+    let batch = s.execute("range.setValues", json!({"range": "A3:B3", "values": [["=B3", "=A3"]]})).unwrap();
+    assert_eq!(batch["cells"], 2);
+    let all = s.execute("formulas.errorChecking", json!({})).unwrap()["circular"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let new_refs = batch["newCircularReferences"].as_array().unwrap();
+    assert_eq!(new_refs.len(), 1);
+    assert!(all.as_array().unwrap().contains(&new_refs[0]));
+    assert!(!original.as_array().unwrap().contains(&new_refs[0]));
+
+    let restored = s.execute("edit.undo", json!({})).unwrap();
+    assert!(restored.get("newCircularReferences").is_none());
+    assert_eq!(s.execute("formulas.errorChecking", json!({})).unwrap()["circular"], original);
+}
+
+#[test]
+fn dynamic_circular_warning_compares_loop_paths() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "B2", "input": "=INDIRECT(\"C2\")"})).unwrap();
+    let closed = s.execute("cell.set", json!({"cell": "C2", "input": "=B2"})).unwrap();
+    assert_eq!(closed["newCircularReferences"], json!(["Sheet1!B2"]));
+
+    let dependent = s.execute("cell.set", json!({"cell": "A1", "input": "=C2"})).unwrap();
+    assert_eq!(dependent["value"], "#CIRC!");
+    assert_eq!(s.execute("formulas.errorChecking", json!({})).unwrap()["circular"], json!(["Sheet1!C2"]));
+    assert!(dependent.get("newCircularReferences").is_none());
+
+    let independent = s.execute("cell.set", json!({"cell": "A1", "input": "=A1"})).unwrap();
+    assert_eq!(independent["newCircularReferences"], json!(["Sheet1!A1"]));
+
+    s.execute("cell.set", json!({"cell": "D2", "input": "=B2"})).unwrap();
+    let redirected = s.execute("cell.set", json!({"cell": "B2", "input": "=INDIRECT(\"D2\")"})).unwrap();
+    assert_eq!(redirected["newCircularReferences"], json!(["Sheet1!B2"]));
+}
+
+#[test]
+fn formula_entry_reports_a_different_loop_sharing_a_cell_after_undo() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=C2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "input": "=C2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "D4", "input": "7"})).unwrap();
+    let undo = s.execute("edit.undo", json!({})).unwrap();
+    assert!(undo.get("newCircularReferences").is_none());
+    assert_eq!(s.execute("formulas.errorChecking", json!({})).unwrap()["circular"], json!(["Sheet1!C2"]));
+
+    let changed = s.execute("cell.set", json!({"cell": "C2", "input": "=B2"})).unwrap();
+    assert_eq!(changed["value"], "#CIRC!");
+    assert_eq!(changed["newCircularReferences"], json!(["Sheet1!B2"]));
+}
+
+#[test]
+fn formula_entry_does_not_report_an_unchanged_loop_after_undo() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "B2", "input": "=INDIRECT(\"C2\")"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=B2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "D4", "input": "7"})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.execute("formulas.errorChecking", json!({})).unwrap()["circular"], json!(["Sheet1!B2"]));
+
+    let dependent = s.execute("cell.set", json!({"cell": "A1", "input": "=C2"})).unwrap();
+    assert_eq!(dependent["value"], "#CIRC!");
+    assert!(dependent.get("newCircularReferences").is_none());
+    assert_eq!(s.execute("formulas.errorChecking", json!({})).unwrap()["circular"], json!(["Sheet1!C2"]));
+}
+
+#[test]
+fn formula_replacement_reports_a_new_circular_reference() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "=2+1"})).unwrap();
+    let result = s.run("edit.replace", json!({"what": "2", "with": "A1"})).unwrap();
+    assert_eq!(result["replaced"], 1);
+    assert_eq!(result["newCircularReferences"], json!(["Sheet1!A1"]));
+    assert!(matches!(&s.take_ui_requests()[..], [crate::UiRequest::CircularReference(at)] if at == "Sheet1!A1"));
+}
+
+#[test]
+fn iterative_formula_entry_does_not_report_a_circular_warning() {
+    let mut s = s();
+    s.execute("formulas.calculationOptions", json!({"iterative": true})).unwrap();
+    let result = s.run("cell.set", json!({"cell": "A1", "input": "=(1+A1)/2"})).unwrap();
+    assert!(result.get("newCircularReferences").is_none());
+    assert!(s.take_ui_requests().is_empty());
+}
+
+#[test]
 fn calculation_options_enable_iterative_calculation() {
     let mut s = s();
     let near = |s: &Session, a: &str, want: f64| {

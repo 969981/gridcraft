@@ -29,9 +29,10 @@ pub mod selection;
 pub mod tables;
 pub mod windows;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gridcraft_calc::Calc;
+use gridcraft_calc::{Calc, Key};
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::Workbook;
 use serde::Serialize;
@@ -71,6 +72,14 @@ pub enum EngineError {
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// A circular reference found by an edit, before later edits can change its representative.
+#[derive(Clone)]
+pub(crate) struct CircularReference {
+    pub(crate) doc: u64,
+    pub(crate) representative: Key,
+    pub(crate) path: Option<Vec<Key>>,
+}
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -488,6 +497,7 @@ impl Default for Prefs {
 pub enum UiRequest {
     Dialog(String, Json),
     Message(String),
+    CircularReference(String),
     /// Start editing the active cell (F2) with optional initial text.
     EditCell(Option<String>),
     /// Put a defined name at the caret of the cell being edited, in place of selected text; with
@@ -527,6 +537,8 @@ pub struct Session {
     /// dry run is put back, and journaling it would evict the person's own oldest entries.
     pub(crate) journal_paused: u32,
     pub ui_requests: Vec<UiRequest>,
+    /// Newly detected circular references from the current command and its nested commands.
+    circular_references: Vec<CircularReference>,
     /// Format painter source style (sticky when double-clicked).
     pub format_painter: Option<(Arc<Workbook>, usize, RangeRef, bool)>,
     /// Find state (last search).
@@ -769,6 +781,7 @@ impl Session {
         });
         let doc_uid = before.as_ref().map(|(uid, ..)| *uid);
         let requests_before = self.ui_requests.len();
+        let circular_before = self.circular_references.len();
         let marked = doc_uid.zip(start).map(|(uid, (_, len))| (uid, len));
         self.marks.extend(marked);
         self.depth = self.depth.saturating_add(1);
@@ -823,6 +836,7 @@ impl Session {
                     self.trim_history();
                     self.group_step = None;
                 }
+                self.circular_references.truncate(circular_before);
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
         };
@@ -831,6 +845,7 @@ impl Session {
         // command that succeeds keeps a group it opened (a debugger's start).
         if result.is_err() {
             self.rollback_groups_from(first_group);
+            self.circular_references.truncate(circular_before);
         }
         if spec.journal && result.is_ok() {
             // A command that started recording is not part of the recording; one that stopped it
@@ -933,7 +948,52 @@ impl Session {
         } else if let Some(uid) = doc_uid {
             self.bound_tail(uid);
         }
-        result
+        let circular = if self.depth == 0 {
+            std::mem::take(&mut self.circular_references)
+        } else {
+            self.circular_references.get(circular_before..).unwrap_or_default().to_vec()
+        };
+        result.map(|mut value| {
+            if !circular.is_empty() && (value.is_object() || value.is_null()) {
+                let surviving = self.surviving_circular_references(&circular);
+                if !surviving.is_empty() {
+                    value["newCircularReferences"] = Json::Array(surviving.into_iter().map(Json::String).collect());
+                }
+            }
+            value
+        })
+    }
+
+    /// A nested edit may create a cycle that a later edit removes before this command returns.
+    fn surviving_circular_references(&self, observed: &[CircularReference]) -> Vec<String> {
+        let mut by_doc = HashMap::new();
+        let mut reported = HashSet::new();
+        observed
+            .iter()
+            .filter_map(|item| {
+                let (doc, representatives, paths) = by_doc
+                    .entry(item.doc)
+                    .or_insert_with(|| {
+                        let doc = self.docs.iter().find(|d| d.uid == item.doc)?;
+                        let representatives: HashSet<_> = doc.calc.circular.iter().copied().collect();
+                        let paths: HashMap<_, _> =
+                            doc.calc.circular.iter().filter_map(|&key| doc.calc.circular_path(key).map(|path| (path, key))).collect();
+                        Some((doc, representatives, paths))
+                    })
+                    .as_ref()?;
+                let representative = item.representative;
+                let key = match item.path.as_deref() {
+                    // The same path may be reported at a different cell after recalculation.
+                    Some(path) => paths.get(path).copied().or_else(|| {
+                        (representatives.contains(&representative) && doc.calc.circular_path(representative).is_none()).then_some(representative)
+                    }),
+                    None => representatives.get(&representative).copied(),
+                }?;
+                let (sheet, cell) = key;
+                let sheet = doc.wb.sheet(sheet)?;
+                reported.insert((item.doc, key)).then(|| format!("{}!{}", gridcraft_formula::quote_sheet(&sheet.name), cell.a1()))
+            })
+            .collect()
     }
 
     /// Runs `f` as one undo step labelled `label` on the active document: whatever commands `f`
@@ -1150,7 +1210,11 @@ impl Session {
     }
 
     pub fn run(&mut self, id: &str, params: Json) -> std::result::Result<Json, String> {
-        self.execute(id, params).map_err(|e| e.to_string())
+        let result = self.execute(id, params).map_err(|e| e.to_string())?;
+        if let Some(at) = result["newCircularReferences"].get(0).and_then(Json::as_str) {
+            self.ui_requests.push(UiRequest::CircularReference(at.to_string()));
+        }
+        Ok(result)
     }
 
     pub fn take_ui_requests(&mut self) -> Vec<UiRequest> {
