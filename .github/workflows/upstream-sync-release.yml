@@ -1,0 +1,155 @@
+name: Upstream sync and release mirror
+
+on:
+  schedule:
+    - cron: '31 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - 'main'
+    paths:
+      - '.github/workflows/upstream-sync-release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync-release
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM: storytold/gridcraft
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Sync upstream main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git checkout -B mirror-main refs/remotes/origin/main
+          git merge --no-edit refs/remotes/upstream/main
+          git push origin HEAD:refs/heads/main
+  releases:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM: storytold/gridcraft
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Mirror official releases independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile
+
+          source, target = os.environ['UPSTREAM'], os.environ['TARGET']
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          def gh(*args):
+              return run('gh', *args)
+          def releases(repo):
+              return [r for page in json.loads(gh('api', '--paginate', '--slurp', f'repos/{repo}/releases?per_page=100')) for r in page]
+          upstream = [r for r in releases(source) if not r['draft']]
+          local = {r['tag_name']: r for r in releases(target)}
+          selected = []
+          for pre in (False, True):
+              candidates = [r for r in upstream if r['prerelease'] == pre]
+              if candidates:
+                  selected.append(max(candidates, key=lambda r: r['published_at'] or r['created_at']))
+          # On later runs also mirror newly published releases since the first successful mirror.
+          mirrored = [r for r in local.values() if f'<!-- upstream-mirror:{source}:' in (r.get('body') or '') and not r['draft']]
+          if mirrored:
+              since = min(r['published_at'] or r['created_at'] for r in mirrored)
+              selected += [r for r in upstream if (r['published_at'] or r['created_at']) >= since or r['tag_name'] in local]
+          selected = list({r['id']: r for r in selected}.values())
+          selected.sort(key=lambda r: r['published_at'] or r['created_at'])
+          official_commits = set()
+          for release in selected:
+              tag = release['tag_name']
+              ref = f'refs/tags/{tag}'
+              run('git', 'check-ref-format', ref)
+              remote = run('git', 'ls-remote', 'upstream', ref)
+              if not remote:
+                  raise RuntimeError(f'Upstream release tag missing: {tag}')
+              remote_sha = remote.split()[0]
+              existing_tag = run('git', 'ls-remote', 'origin', ref)
+              if existing_tag and existing_tag.split()[0] != remote_sha:
+                  raise RuntimeError(f'Local tag diverged: {tag}; refusing force push')
+              run('git', 'fetch', '--no-tags', 'upstream', f'{ref}:{ref}')
+              official_commits.add(run('git', 'rev-parse', f'{ref}^{{commit}}'))
+              if not existing_tag:
+                  run('git', 'push', 'origin', f'{ref}:{ref}')
+              fields = {k: release.get(k) for k in ('name','body','tag_name','prerelease')}
+              fields['assets'] = [{k: a.get(k) for k in ('id','name','size','updated_at','digest','label')} for a in release['assets']]
+              fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+              marker = f'<!-- upstream-mirror:{source}:{fingerprint} -->'
+              prefix = f'<!-- upstream-mirror:{source}:'
+              old = local.get(tag)
+              if old and prefix not in (old.get('body') or ''):
+                  print(f'Skipping independently managed release: {tag}')
+                  continue
+              if old and not old['draft'] and marker in (old.get('body') or '') and sorted((a['name'], a['size']) for a in old['assets']) == sorted((a['name'], a['size']) for a in release['assets']):
+                  print(f'Unchanged release: {tag}')
+                  continue
+              with tempfile.TemporaryDirectory() as temp:
+                  root = pathlib.Path(temp)
+                  assets = root / 'assets'
+                  assets.mkdir()
+                  if release['assets']:
+                      gh('release', 'download', '--repo', source, '--dir', str(assets), '--pattern', '*', '--', tag)
+                  for a in release['assets']:
+                      path = assets / a['name']
+                      if not path.is_file() or path.stat().st_size != a['size']:
+                          raise RuntimeError(f'Asset verification failed: {a["name"]}')
+                      if (a.get('digest') or '').startswith('sha256:'):
+                          with path.open('rb') as f:
+                              if hashlib.file_digest(f, 'sha256').hexdigest() != a['digest'].split(':',1)[1]:
+                                  raise RuntimeError(f'Asset digest mismatch: {a["name"]}')
+                  notes = root / 'notes.md'
+                  notes.write_text(f'Mirrored from {release["html_url"]}. Original upstream binaries, not rebuilt here.\n\n{release.get("body") or ""}\n\n{marker}\n', encoding='utf-8')
+                  title = release['name'] or tag
+                  if not old:
+                      flags = ['--prerelease'] if release['prerelease'] else []
+                      gh('release','create','--repo',target,'--verify-tag','--draft','--title',title,'--notes-file',str(notes),*flags,'--',tag)
+                  for a in release['assets']:
+                      gh('release','upload','--repo',target,'--clobber','--',tag,str(assets / a['name']))
+                  # Remove obsolete assets only from releases owned by this mirror.
+                  if old:
+                      names = {a['name'] for a in release['assets']}
+                      for a in old['assets']:
+                          if a['name'] not in names:
+                              gh('api','--method','DELETE',f'repos/{target}/releases/assets/{a["id"]}')
+                  gh('release','edit','--repo',target,'--draft=false',f'--prerelease={str(release["prerelease"]).lower()}','--title',title,'--notes-file',str(notes),'--',tag)
+                  print(f'Mirrored release: {tag}')
+          # Publish a source-only prerelease for upstream main commits without an official package.
+          sha = run('git','rev-parse','refs/remotes/upstream/main')
+          snapshot = f'upstream-source-{sha[:12]}'
+          if sha not in official_commits and snapshot not in local and subprocess.run(['git','merge-base','--is-ancestor',sha,'refs/remotes/origin/main']).returncode == 0:
+              gh('release','create','--repo',target,'--target',sha,'--prerelease','--latest=false','--title',f'Upstream source {sha[:12]}','--notes',f'Source-only snapshot of https://github.com/{source}/commit/{sha}. No locally built installers.','--',snapshot)
+          PY
